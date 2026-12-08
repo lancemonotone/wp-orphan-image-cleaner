@@ -72,16 +72,16 @@ function within(root, target) {
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
 }
 
-async function checkedDirectory(directory, create = false) {
+async function checkedDirectory(directory, createMode) {
   const parent = path.dirname(directory);
-  if (parent !== directory) await checkedDirectory(parent, create);
+  if (parent !== directory) await checkedDirectory(parent, createMode);
   let stat;
   try {
     stat = await fsp.lstat(directory);
   } catch (error) {
-    if (!create || error.code !== "ENOENT") throw error;
+    if (createMode === undefined || error.code !== "ENOENT") throw error;
     try {
-      await fsp.mkdir(directory, { mode: 0o700 });
+      await fsp.mkdir(directory, { mode: createMode });
     } catch (mkdirError) {
       if (mkdirError.code !== "EEXIST") throw mkdirError;
     }
@@ -272,6 +272,8 @@ async function inspectBackup(zipPath, stage) {
     if (!supportedPath || !imageRelationship(path.posix.basename(name)) ||
         !entry || listed.has(name) || !Number.isSafeInteger(record.size) || record.size < 0 ||
         entry.uncompressedSize !== record.size ||
+        (record.mode !== undefined &&
+          (!Number.isInteger(record.mode) || record.mode < 0 || record.mode > 0o7777)) ||
         ((manifest.version === 1 || record.sha256 !== undefined) &&
           (typeof record.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.sha256)))) {
       throw new Error("Invalid manifest record: " + name);
@@ -280,7 +282,7 @@ async function inspectBackup(zipPath, stage) {
     for (let dir = path.posix.dirname(name); dir !== "."; dir = path.posix.dirname(dir)) {
       neededDirectories.add(dir);
     }
-    return { name, size: record.size, sha256: record.sha256, entry };
+    return { name, size: record.size, sha256: record.sha256, mode: record.mode, entry };
   });
   if (directories.some(dir => !neededDirectories.has(dir)) ||
       manifest.totalSize !== records.reduce((sum, record) => sum + record.size, 0)) {
@@ -306,7 +308,7 @@ function verifyEntry(entry, measured, name) {
 }
 
 async function createBackup(directory, uploads, candidates, stage) {
-  await checkedDirectory(directory, true);
+  await checkedDirectory(directory, 0o700);
   const records = [];
   for (const [index, candidate] of candidates.entries()) {
     archivePath(candidate.path);
@@ -319,7 +321,8 @@ async function createBackup(directory, uploads, candidates, stage) {
     if (copied !== size || !sameFile(candidate.stat, await regularFile(source))) {
       throw new Error("Candidate changed: " + candidate.path);
     }
-    records.push({ path: candidate.path, size, sha256, staged });
+    const mode = process.platform === "win32" ? undefined : Number(candidate.stat.mode & 0o777n);
+    records.push({ path: candidate.path, size, sha256, mode, staged });
   }
 
   const stem = BACKUP_PREFIX + "-" + new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomUUID();
@@ -410,7 +413,7 @@ async function resolveBackup(value, backupDir, uploads) {
 
 async function createLog() {
   const directory = path.resolve("logs");
-  await checkedDirectory(directory, true);
+  await checkedDirectory(directory, 0o700);
   const file = path.join(directory, BACKUP_PREFIX + "-" + randomUUID() + ".csv");
   const output = await fsp.open(file, "wx", 0o600);
   try {
@@ -494,13 +497,26 @@ async function restore(uploads, zipPath, stage, removeBackup, log) {
     let detail = "";
     try {
       if (!within(uploads, destination)) throw new Error("Destination escapes uploads");
-      await checkedDirectory(path.dirname(destination), true);
+      await checkedDirectory(path.dirname(destination), 0o755);
       await fsp.copyFile(record.staged, destination, fs.constants.COPYFILE_EXCL);
       const stat = await regularFile(destination);
-      const measured = await measure(fs.createReadStream(destination, { flags: readFlags() }), record.size);
-      if (measured.size !== record.size || measured.sha256 !== record.sha256 ||
-          !sameFile(stat, await regularFile(destination))) {
-        throw new Error("Restored file failed integrity verification");
+      const handle = await fsp.open(destination, readFlags());
+      try {
+        if (!sameFile(stat, await handle.stat({ bigint: true }))) {
+          throw new Error("Restored file changed before verification");
+        }
+        const measured = await measure(handle.createReadStream({ autoClose: false }), record.size);
+        if (measured.size !== record.size || measured.sha256 !== record.sha256 ||
+            !sameFile(stat, await regularFile(destination))) {
+          throw new Error("Restored file failed integrity verification");
+        }
+        // chmod ignores umask. Apply it to the fallback and set permissions on the verified file.
+        if (process.platform !== "win32") {
+          const mode = record.mode === undefined ? 0o644 & ~process.umask() : record.mode & 0o777;
+          await handle.chmod(mode);
+        }
+      } finally {
+        await handle.close();
       }
       status = "RESTORED";
       restored++;

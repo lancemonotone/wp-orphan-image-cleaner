@@ -221,6 +221,73 @@ test("legacy ZIP restores Windows manifest paths and older root files", async t 
   await assert.rejects(fs.stat(zip), { code: "ENOENT" });
 });
 
+async function posixModesSupported(t, f) {
+  const probe = path.join(f.cwd, "mode-probe");
+  await fs.writeFile(probe, "");
+  try {
+    await fs.chmod(probe, 0o640);
+    if (((await fs.stat(probe)).mode & 0o777) === 0o640) return true;
+  } catch (error) {
+    if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(error.code)) throw error;
+  }
+  t.skip("Fixture filesystem lacks POSIX permission bits");
+  return false;
+}
+
+const windowsModes = { skip: process.platform === "win32" && "Windows lacks POSIX permission bits" };
+
+test("POSIX restore preserves media permissions while keeping ZIPs and staging private", windowsModes, async t => {
+  const f = await fixture(t);
+  if (!await posixModesSupported(t, f)) return;
+  await f.put(photo);
+  await fs.chmod(f.file(photo), 0o664);
+  const cleanHook = await f.hook("process.umask(0);");
+  success(f.run(["--clean"], cleanHook));
+  const [zip] = await fs.readdir(f.backupDir);
+  assert.equal((await fs.stat(f.backupDir)).mode & 0o777, 0o700);
+  assert.equal((await fs.stat(path.join(f.backupDir, zip))).mode & 0o777, 0o600);
+
+  const restoreHook = await f.hook(`
+    process.umask(0o077);
+    const fs = require("node:fs/promises");
+    const copy = fs.copyFile;
+    fs.copyFile = async (source, ...options) => {
+      const assert = require("node:assert/strict");
+      assert.equal((await fs.stat(source)).mode & 0o777, 0o600);
+      assert.equal((await fs.stat(require("node:path").dirname(source))).mode & 0o777, 0o700);
+      return copy(source, ...options);
+    };
+  `);
+  success(f.run(["--restore"], restoreHook));
+  assert.equal((await fs.stat(f.file(photo))).mode & 0o7777, 0o664);
+});
+
+test("POSIX restore applies umask to defaults, strips privileged bits, and preserves existing modes", windowsModes, async t => {
+  const f = await fixture(t);
+  if (!await posixModesSupported(t, f)) return;
+  const conflict = "2025/02/existing-30x40.jpg";
+  const privileged = "2025/01/privileged-30x40.jpg";
+  await f.put(conflict, "keep");
+  await fs.chmod(f.file("2025"), 0o711);
+  await fs.chmod(f.file(conflict), 0o606);
+  const zip = path.join(f.cwd, "permissions.zip");
+  await makeZip(zip, [
+    { path: photo, size: 3 },
+    { path: privileged, size: 3, mode: 0o7754 },
+    { path: conflict, size: 3, mode: 0o644 },
+  ], [[photo, "one"], [privileged, "two"], [conflict, "bad"]]);
+
+  const result = f.run(["--restore", zip], await f.hook("process.umask(0o027);"));
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /2 restored, 1 failed/);
+  assert.equal((await fs.stat(f.file(photo))).mode & 0o7777, 0o640);
+  assert.equal((await fs.stat(f.file(privileged))).mode & 0o7777, 0o754);
+  assert.equal((await fs.stat(f.file("2025/01"))).mode & 0o7777, 0o750);
+  assert.equal((await fs.stat(f.file("2025"))).mode & 0o7777, 0o711);
+  assert.equal((await fs.stat(f.file(conflict))).mode & 0o7777, 0o606);
+  assert.equal(await fs.readFile(f.file(conflict), "utf8"), "keep");
+});
+
 test("existing targets survive partial restoration, and --delete retains the backup", async t => {
   const f = await fixture(t);
   const second = "2025/01/other-30x40.png";

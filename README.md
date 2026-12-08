@@ -57,6 +57,8 @@ Restore: 1 restored, 0 failed.
 
 Restore validates the archive and manifest before writing media files, refuses to overwrite existing destinations, and retains the backup by default.
 
+On POSIX filesystems, restore preserves recorded file permissions while omitting setuid, setgid, and sticky bits. Files without recorded permissions default to `0644`, and new uploads subdirectories default to `0755`, both reduced by the process umask. Backup and staging permissions remain private.
+
 [Full console examples captured from the regression fixture](docs/console-examples.md).
 
 ## Command-line options
