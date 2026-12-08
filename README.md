@@ -1,79 +1,120 @@
 # WordPress Orphan Image Cleaner
 
-A Node.js CLI for finding WordPress image variants with no matching parent filename, with backup and restore functionality. Candidate detection uses filenames only. A candidate may still be in use.
+A Node.js command-line utility for finding possible orphaned WordPress image variants, with dry-run, verified ZIP backups, restoration, and CSV logging.
 
-## Features
+## Why I built it
 
-- Scans the `YYYY/MM` directories under the selected uploads directory
-- Lists possible orphaned size variants for review
-- Creates backup ZIP files before deletion
-- Restore functionality from backup files
-- Detailed CSV logging of all operations
-- Dry-run mode for safe testing
+WordPress generates multiple image sizes for each upload. Over time, an uploads directory can accumulate generated files whose original images are no longer present.
 
-## Usage
+I wanted a way to investigate those files without manually going through years of uploads. The idea is straightforward: scan the filesystem, identify filename relationships, and make cleanup reversible.
 
-```bash
-# Preview and review candidate filenames
+**A missing parent filename does not prove that an image is unused.** This tool does not query the WordPress database, attachment metadata, or page content. Review the candidates and check their references before cleaning. Keep a separate site backup and work against a stable copy of uploads whenever possible.
+
+## Getting started
+
+Requires Node.js 22.2 or later.
+
+```sh
+npm ci
 npm run scan -- --uploads "/path/to/wp-content/uploads"
+```
 
-# Remove candidates only after creating and verifying a backup
+The scan is read-only with respect to media files. It writes a CSV report in `./logs/` so you can review the results before deciding whether to proceed.
+
+Here is output from a temporary test fixture:
+
+```text
+Scanned images: 1. Filename-based candidates: 1.
+CANDIDATE 2025/01/lost-300x200.jpg
+Dry run: no media files changed. Review candidates before cleanup.
+```
+
+## Cleanup and restoration
+
+After reviewing the candidates:
+
+```sh
 npm run clean -- --uploads "/path/to/wp-content/uploads"
+```
 
-# Restore the latest backup without overwriting existing files
+The cleaner creates a ZIP containing the candidate files and a manifest, verifies the archive against the scanned files, and rechecks the candidates before deleting them.
+
+```text
+DELETED 2025/01/lost-300x200.jpg
+Cleanup: 1 deleted, 0 failed, 0 skipped, 7 bytes removed.
+```
+
+To restore from the latest backup:
+
+```sh
 npm run restore -- --uploads "/path/to/wp-content/uploads"
+```
 
-# Delete the backup ZIP after a fully successful restoration
-npm run restore:delete -- --uploads "/path/to/wp-content/uploads"
+```text
+RESTORED 2025/01/lost-300x200.jpg
+Restore: 1 restored, 0 failed.
+```
 
-# Restore a specific ZIP
+Restore validates the archive and manifest before writing media files, refuses to overwrite existing destinations, and retains the backup by default.
+
+[Full console examples captured from the regression fixture](docs/console-examples.md).
+
+## Command-line options
+
+| Option | Behavior |
+| --- | --- |
+| `--dry-run` | List candidates without changing media (default action). |
+| `--clean` | Remove candidates after backup verification. |
+| `--restore [ZIP]` | Restore a specified backup or auto-detect the latest one. |
+| `--delete` | Remove the ZIP only after a fully successful restore. |
+| `--uploads PATH` | Select the uploads directory. |
+| `--backup-dir PATH` | Select a backup location outside uploads for cleanup. |
+| `--help` | Show command-line help. |
+
+The default uploads path is `../wp-content/uploads`, relative to the working directory. I recommend specifying it explicitly.
+
+Backups default to `~/.wp-oic/backups/<uploads ID>/`. If you choose another location, keep it outside publicly served directories. Legacy ZIPs in uploads can also be restored.
+
+For a particular archive:
+
+```sh
 node app.js --uploads "/path/to/wp-content/uploads" --restore "/private/backups/wp-oic-example.zip"
 ```
 
-The default uploads path is `../wp-content/uploads` relative to the working directory. Use `--backup-dir PATH` to select a backup location outside uploads. `--clean` performs cleanup and `--delete` applies only to restoration. With no action specified, the CLI runs a dry run. Exit codes are `0` for success, `1` for failed or incomplete operations, and `2` for invalid arguments.
+Exit codes: `0` for success, `1` for a failed or incomplete operation, and `2` for invalid arguments.
 
-## Installation
+## How detection works
 
-```bash
-npm ci
+The scanner examines regular image files in WordPress's `YYYY/MM` directory structure, looking for exact parent filenames. It handles common patterns such as:
+
+| Example | Relationship |
+| --- | --- |
+| `image-300x200.jpg` | Standard generated size |
+| `image-scaled-300x200.jpg` | Scaled image variant |
+| `image-e1234567890-300x200.jpg` | Edited image variant |
+| `image-scaled-e1234567890-300x200.jpg` | Combined modifiers |
+| `image-300x200.jpg.webp` | WebP copy |
+
+Standalone native scaled and edited images are preserved as possible originals. Files that appear to be parents of other images are also preserved. Filename matching follows the host filesystem's case behavior.
+
+## Safety and limitations
+
+The utility does not follow symbolic links during scanning or accept unsafe restore destinations. New backups include SHA-256 checksums, and restoration verifies archive integrity. Older backups without SHA-256 checksums are supported using ZIP integrity checks.
+
+Backup failures stop cleanup. Changed candidates are skipped, existing restore destinations are preserved, and incomplete operations return a nonzero exit code. A partial restore never triggers automatic backup deletion.
+
+Filesystem validation and mutation cannot be made fully atomic with these portable checks. Do not run cleanup or restore while another process is modifying the uploads tree. Filename heuristics cannot establish whether a site actually references a file.
+
+## Tests
+
+```sh
+npm test
 ```
 
-## Requirements
+The regression suite uses temporary directories rather than a real WordPress installation. It covers filename detection, dry runs, directory read failures, backup verification, changed candidates, restore conflicts, legacy archives, unsafe archive paths, corrupt data, and symbolic links.
 
-- Node.js 22.2 or later
-- Read access to an uploads directory and write access for cleanup or restore
+The original diagnostic scripts remain available as `npm run test:version`, `npm run test:wp-version`, and `npm run test:sizes`.
 
-## File Patterns Detected
+## License
 
-The tool identifies orphaned files based on these patterns:
-
-### Size Variants
-
-- Standard sizes: `image-300x200.jpg`
-- Scaled sizes: `image-scaled-300x200.jpg`
-- Edited sizes: `image-e1234567890-300x200.jpg`
-- Scaled and edited sizes: `image-scaled-e1234567890-300x200.jpg`
-- WebP copies: `image-300x200.jpg.webp`
-
-### Parent Files
-
-- Scaled parents: `image-scaled.jpg`
-- Edited parents: `image-e1234567890.jpg`
-- WebP parents: `image-scaled.jpg.webp`
-
-## Safety Features
-
-- Verified ZIP backup before any candidate deletion
-- Detailed logging to CSV files
-- Dry-run mode for preview
-- Restore capability from backups
-- Only scans WordPress year/month folder structure
-
-## Output
-
-- Console progress and results
-- CSV logs in `./logs/` directory
-- Backup ZIP files in `~/.wp-oic/backups/<uploads ID>/` by default
-- [Console examples captured from a temporary fixture](docs/console-examples.md)
-
-`npm test` runs the regression suite using temporary directories. The original diagnostics are available through `npm run test:version`, `npm run test:wp-version`, and `npm run test:sizes`.
+ISC, as declared in `package.json`.
