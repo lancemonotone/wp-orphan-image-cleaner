@@ -4,3 +4,4 @@ logs/
 *.csv
 *.log
 *.txt
+.cursor/
