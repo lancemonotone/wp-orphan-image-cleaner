@@ -7,11 +7,15 @@
     "start": "node app.js --help",
     "scan": "node app.js --dry-run",
     "clean": "node app.js --clean",
-    "clean:delete": "node app.js --clean --delete",
     "restore": "node app.js --restore",
     "restore:delete": "node app.js --restore --delete",
-    "test": "node tests/version.js && node tests/wp-version.js",
+    "test": "node --test tests/filesystem.test.js",
+    "test:version": "node tests/version.js",
+    "test:wp-version": "node tests/wp-version.js",
     "test:sizes": "node tests/get-image-sizes.js"
+  },
+  "engines": {
+    "node": ">=22.2.0"
   },
   "keywords": [
     "wordpress",
@@ -25,6 +29,6 @@
   "license": "ISC",
   "dependencies": {
     "archiver": "^7.0.1",
-    "unzipper": "^0.12.3"
+    "unzipper": "^0.12.5"
   }
 }
