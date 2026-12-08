@@ -117,4 +117,4 @@ The original diagnostic scripts remain available as `npm run test:version`, `npm
 
 ## License
 
-ISC, as declared in `package.json`.
+Licensed under the [ISC License](LICENSE).
