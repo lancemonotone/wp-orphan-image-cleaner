@@ -1,987 +1,589 @@
 #!/usr/bin/env node
 
-/**
- * WordPress Orphaned Image Sizes Cleanup Tool (wp-orphan-image-cleaner)
- *
- * Identifies and removes orphaned image size files (thumbnails without parent images)
- * with backup and restore functionality.
- *
- * Usage:
- *   node app.js --dry-run           # Preview what would be deleted
- *   node app.js --delete           # Actually delete with backup
- *   node app.js --restore ZIPFILE  # Restore from backup
- */
+const fs = require("node:fs");
+const fsp = fs.promises;
+const path = require("node:path");
+const os = require("node:os");
+const { createHash, randomUUID } = require("node:crypto");
+const { crc32 } = require("node:zlib");
+const { Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const archiver = require("archiver");
+const unzipper = require("unzipper");
 
-const fs = require("fs").promises;
-const fsSync = require("fs");
-const path = require("path");
-
-// Configuration
-const UPLOADS_PATH = "../wp-content/uploads";
+const DEFAULT_UPLOADS = "../wp-content/uploads";
 const BACKUP_PREFIX = "wp-oic";
-const LOGS_DIR = "./logs";
-
-// Image size patterns (based on your WordPress analysis)
-// All patterns extract the ROOT parent name (original file) for proper orphan detection
+const IMAGE_EXTENSION = /(\.(?:(?:jpe?g|png|gif)\.webp|jpe?g|png|gif|webp))$/i;
 const SIZE_PATTERNS = [
-  // SIZE VARIANTS (with dimensions) - look for original parent
-  /^(.+)-(\d+)x(\d+)(\.(jpg|jpeg|png|gif|webp))$/i, // Standard: image-300x200.jpg
-  /^(.+)-scaled-(\d+)x(\d+)(\.(jpg|jpeg|png|gif|webp))$/i, // Scaled: image-scaled-300x200.jpg → looks for image.jpg
-  /^(.+)-e\d+-(\d+)x(\d+)(\.(jpg|jpeg|png|gif|webp))$/i, // Edited: image-e1234567890-300x200.jpg
-  /^(.+)-scaled-e\d+-(\d+)x(\d+)(\.(jpg|jpeg|png|gif|webp))$/i, // Scaled+Edited: image-scaled-e1234567890-300x200.jpg → looks for image.jpg
-  /^(.+)-(\d+)x(\d+)(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP copies: image-300x200.jpg.webp
-  /^(.+)-scaled-(\d+)x(\d+)(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP scaled: image-scaled-300x200.jpg.webp → looks for image.jpg
-  /^(.+)-e\d+-(\d+)x(\d+)(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP edited: image-e1234567890-300x200.jpg.webp
-  /^(.+)-scaled-e\d+-(\d+)x(\d+)(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP scaled+edited: image-scaled-e1234567890-300x200.jpg.webp → looks for image.jpg
+  /^(.+)(-scaled-e\d+|-e\d+-scaled)-\d+x\d+$/i,
+  /^(.+)(-scaled|-e\d+)-\d+x\d+$/i,
+  /^(.+)()-\d+x\d+$/i,
 ];
-
-// PARENT FILE patterns - files that should have original parents but might be orphaned
 const PARENT_PATTERNS = [
-  /^(.+)-scaled(\.(jpg|jpeg|png|gif|webp))$/i, // Scaled parents: image-scaled.jpg → looks for image.jpg
-  /^(.+)-scaled(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP of scaled parents: image-scaled.jpg.webp → looks for image.jpg
-  /^(.+)-e\d+(\.(jpg|jpeg|png|gif|webp))$/i, // Edited parents: image-e1234567890.jpg → looks for image.jpg
-  /^(.+)-e\d+(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP of edited parents: image-e1234567890.jpg.webp → looks for image.jpg
-  /^(.+)-scaled-e\d+(\.(jpg|jpeg|png|gif|webp))$/i, // Scaled+edited parents: image-scaled-e1234567890.jpg → looks for image.jpg
-  /^(.+)-scaled-e\d+(\.(jpg|jpeg|png|gif)\.webp)$/i, // WebP of scaled+edited parents: image-scaled-e1234567890.jpg.webp → looks for image.jpg
+  /^(.+)(-scaled-e\d+|-e\d+-scaled)$/i,
+  /^(.+)(-scaled|-e\d+)$/i,
 ];
 
-class OrphanedImageCleaner {
-  constructor() {
-    this.orphanedFiles = [];
-    this.totalScanned = 0;
-    this.totalSize = 0;
-    this.backupPath = "";
-    this.logPath = "";
-    this.csvRows = [];
-
-    // Parse command line arguments
-    const args = process.argv.slice(2);
-    this.isDryRun = args.includes("--dry-run");
-    this.shouldClean = args.includes("--clean");
-    this.shouldRestore = args.includes("--restore");
-    this.deleteBackups = args.includes("--delete");
-
-    // Parse restore file (only if next arg exists and doesn't start with --)
-    this.restoreFile = null;
-    if (this.shouldRestore) {
-      const restoreIndex = args.indexOf("--restore");
-      const nextArg = args[restoreIndex + 1];
-      if (nextArg && !nextArg.startsWith("--")) {
-        this.restoreFile = nextArg;
-      }
+function parseArgs(args) {
+  const options = {};
+  while (args.length) {
+    const flag = args.shift();
+    if (!["--help", "--dry-run", "--clean", "--restore", "--delete", "--uploads", "--backup-dir"].includes(flag)) {
+      throw new Error("Unknown argument: " + flag);
+    }
+    if (Object.hasOwn(options, flag)) throw new Error("Repeated option: " + flag);
+    options[flag] = true;
+    if (["--uploads", "--backup-dir", "--restore"].includes(flag) && args[0] && !args[0].startsWith("-")) {
+      options[flag] = args.shift();
+    }
+    if (["--uploads", "--backup-dir"].includes(flag) && options[flag] === true) {
+      throw new Error("Missing path for " + flag);
     }
   }
-
-  /**
-   * Initialize CSV logging
-   */
-  async initializeLogging() {
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-
-    this.logPath = path.join(LOGS_DIR, `${BACKUP_PREFIX}-${timestamp}.csv`);
-
-    // Create logs directory if it doesn't exist
-    await fs.mkdir(LOGS_DIR, { recursive: true });
-
-    // CSV header
-    const header =
-      "timestamp,operation,file_path,file_size_bytes,file_size_formatted,dimensions,base_name,status,error_message\n";
-    await fs.writeFile(this.logPath, header);
-
-    console.log(`📝 Logging to: ${this.logPath}`);
+  const actions = ["--dry-run", "--clean", "--restore"].filter(flag => options[flag]);
+  if (actions.length > 1 || (options["--help"] && Object.keys(options).length > 1)) {
+    throw new Error("Choose one action: --dry-run, --clean, --restore, or --help");
   }
-
-  /**
-   * Log entry to CSV
-   */
-  async logToCsv(
-    operation,
-    filePath = "",
-    fileSize = 0,
-    dimensions = "",
-    baseName = "",
-    status = "",
-    errorMessage = ""
-  ) {
-    const timestamp = new Date().toISOString();
-    const formattedSize = fileSize > 0 ? this.formatBytes(fileSize) : "";
-
-    const row =
-      [
-        timestamp,
-        operation,
-        filePath,
-        fileSize,
-        formattedSize,
-        dimensions,
-        baseName,
-        status,
-        errorMessage,
-      ]
-        .map((field) => `"${String(field).replace(/"/g, '""')}"`)
-        .join(",") + "\n";
-
-    await fs.appendFile(this.logPath, row);
+  if (options["--delete"] && !options["--restore"]) {
+    throw new Error("--delete only removes a backup after a complete --restore");
   }
+  return options;
+}
 
-  /**
-   * Main execution method
-   */
-  async run() {
-    const args = process.argv.slice(2);
+function help() {
+  console.log([
+    "Usage: node app.js [--uploads PATH] [--backup-dir PATH] ACTION",
+    "",
+    "  --dry-run          List filename-based candidates (default action)",
+    "  --clean            Remove candidates after verifying a ZIP backup",
+    "  --restore [ZIP]    Restore a specific ZIP or the latest available backup",
+    "  --delete           Delete the ZIP only after a fully successful restore",
+    "  --uploads PATH     Uploads directory (default: " + DEFAULT_UPLOADS + ")",
+    "  --backup-dir PATH  Backup directory (default: ~/.wp-oic/backups/<uploads ID>)",
+    "  --help             Show this help",
+    "",
+    "Only YYYY/MM directories are scanned. A candidate is a filename match,",
+    "not evidence that WordPress or another site no longer uses the file.",
+  ].join("\n"));
+}
 
-    if (args.includes("--help") || args.length === 0) {
-      this.showHelp();
-      return;
-    }
+function within(root, target) {
+  const relative = path.relative(root, target);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
+}
 
-    // Validate that only recognized flags are provided
-    const validFlags = ["--dry-run", "--clean", "--restore", "--delete"];
-    const invalidFlags = args.filter((arg, index) => {
-      // Skip filename after --restore
-      if (index > 0 && args[index - 1] === "--restore") {
-        return false;
-      }
-      // Check if it's a flag (starts with --) and not in valid list
-      return arg.startsWith("--") && !validFlags.includes(arg);
-    });
-
-    if (invalidFlags.length > 0) {
-      console.log(`❌ Invalid flag(s): ${invalidFlags.join(", ")}`);
-      console.log("Use --help for valid options.\n");
-      this.showHelp();
-      return;
-    }
-
-    // Validate that at least one action flag is provided
-    if (!this.isDryRun && !this.shouldClean && !this.shouldRestore) {
-      console.log("❌ No action specified. Please provide an action flag:");
-      console.log("   --dry-run    (scan only)");
-      console.log("   --clean      (delete with backup)");
-      console.log("   --restore    (restore from backup)\n");
-      this.showHelp();
-      return;
-    }
-
-    console.log("🔍 WordPress Orphaned Image Cleaner");
-    console.log("=====================================");
-
-    // Show active flags and expected behavior
-    const activeFlags = [];
-    if (this.isDryRun) activeFlags.push("--dry-run");
-    if (this.shouldClean) activeFlags.push("--clean");
-    if (this.shouldRestore) activeFlags.push("--restore");
-    if (this.deleteBackups) activeFlags.push("--delete");
-
-    if (activeFlags.length > 0) {
-      console.log(`🔧 Options detected: ${activeFlags.join(" ")}`);
-
-      if (this.shouldRestore) {
-        console.log(`🔄 Restore mode: Files will be restored from backup ZIP`);
-        if (this.deleteBackups) {
-          console.log(
-            `🗑️  Backup cleanup: ZIP file will be deleted after restore`
-          );
-        } else {
-          console.log(
-            `💾 Backup preservation: ZIP file will be kept after restore (default)`
-          );
-        }
-      } else if (this.isDryRun) {
-        console.log(`👁️  Preview mode: Files will be scanned but not deleted`);
-      } else if (this.shouldClean) {
-        console.log(
-          `🗑️  Clean mode: Orphaned files will be deleted with backup`
-        );
-        if (this.deleteBackups) {
-          console.log(
-            `🧹 Backup cleanup: Temporary backup directory will be cleaned up`
-          );
-        } else {
-          console.log(
-            `💾 Backup preservation: Backup directory and ZIP will be kept (default)`
-          );
-        }
-      }
-      console.log(""); // Add blank line
-    }
-
-    await this.initializeLogging();
-
-    if (this.shouldRestore) {
-      if (!this.restoreFile) {
-        // Auto-find latest backup if no file specified
-        const latestBackup = await this.findLatestBackup();
-        if (!latestBackup) {
-          console.log("❌ No backup files found to restore from");
-          console.log("   You can also specify a backup ZIP file manually:");
-          console.log(
-            "   Example: node app.js --restore wp-oic-2024-01-15T10-30-00.zip"
-          );
-          return;
-        }
-        console.log(`🔍 Auto-detected latest backup: ${latestBackup}`);
-        await this.restoreFromBackup(latestBackup);
-      } else {
-        await this.restoreFromBackup(this.restoreFile);
-      }
-      return;
-    }
-
-    console.log(`📊 Scanning for orphaned images...`);
-    await this.scanForOrphans();
-
-    if (this.orphanedFiles.length === 0) {
-      console.log("✅ No orphaned images found!");
-      await this.logToCsv(
-        "SCAN_COMPLETE",
-        "",
-        0,
-        "",
-        "",
-        "SUCCESS",
-        "No orphaned files found"
-      );
-      return;
-    }
-
-    this.displayResults(this.isDryRun);
-
-    if (this.isDryRun) {
-      console.log(
-        "\n🔍 This was a dry run. Use --delete to actually delete files."
-      );
-      await this.logToCsv(
-        "SCAN_COMPLETE",
-        "",
-        this.totalSize,
-        "",
-        "",
-        "SUCCESS",
-        `Dry run completed. Found ${
-          this.orphanedFiles.length
-        } orphaned files totaling ${this.formatBytes(this.totalSize)}`
-      );
-    } else if (this.shouldClean) {
-      await this.deleteWithBackup();
-    }
-  }
-
-  /**
-   * Show help information
-   */
-  showHelp() {
-    console.log(`
-🔍 WordPress Orphaned Image Cleaner
-====================================
-
-This script identifies and removes orphaned image files that exist on disk
-but have no corresponding entries in the WordPress database.
-
-USAGE:
-  node app.js [options]
-
-OPTIONS:
-  --help           Show this help message
-  --dry-run        Scan and report orphaned files without deleting them
-  --clean          Delete orphaned files with backup (keeps backup files by default)
-  --delete         Delete backup files after operations (use with --clean or --restore)
-  --restore [zip]  Restore files from backup ZIP file (auto-detects latest if no file specified)
-
-EXAMPLES:
-  # Show help
-  node app.js
-
-  # Scan for orphaned files (dry run)
-  node app.js --dry-run
-
-  # Delete orphaned files with backup (keeps backup files)
-  node app.js --clean
-
-  # Delete orphaned files and cleanup backup files
-  node app.js --clean --delete
-
-  # Restore from latest backup (keeps backup ZIP)
-  node app.js --restore
-
-  # Restore from latest backup and delete backup ZIP
-  node app.js --restore --delete
-
-  # Restore from specific backup
-  node app.js --restore wp-oic-2024-01-15T10-30-00.zip
-
-NOTES:
-  - Backup ZIP files are created in the uploads directory
-  - CSV logs are saved to ./logs/ directory
-  - Backup files are kept by default for safety
-  - Use --delete flag to cleanup backup files after operations
-  - Always test with --dry-run first on production sites
-`);
-  }
-
-  /**
-   * Scan uploads directory for orphaned image files
-   */
-  async scanForOrphans() {
-    console.log("🔍 Scanning for orphaned image size files...");
-    console.log(`📁 Scanning directory: ${UPLOADS_PATH}`);
-
-    await this.scanDirectory(UPLOADS_PATH);
-
-    console.log(`\n📊 Scan complete!`);
-    console.log(`   Total files scanned: ${this.totalScanned}`);
-    console.log(`   Orphaned files found: ${this.orphanedFiles.length}`);
-    console.log(`   Total orphaned size: ${this.formatBytes(this.totalSize)}`);
-  }
-
-  /**
-   * Recursively scan directory for image files
-   * Only scans WordPress year/month folders (YYYY/MM pattern)
-   */
-  async scanDirectory(dirPath) {
+async function checkedDirectory(directory, create = false) {
+  const parent = path.dirname(directory);
+  if (parent !== directory) await checkedDirectory(parent, create);
+  let stat;
+  try {
+    stat = await fsp.lstat(directory);
+  } catch (error) {
+    if (!create || error.code !== "ENOENT") throw error;
     try {
-      const items = await fs.readdir(dirPath, { withFileTypes: true });
-
-      for (const item of items) {
-        const fullPath = path.join(dirPath, item.name);
-
-        if (item.isDirectory()) {
-          // Only scan year/month folders (WordPress media organization)
-          if (this.shouldScanDirectory(dirPath, item.name)) {
-            await this.scanDirectory(fullPath);
-          }
-        } else if (item.isFile() && this.isImageFile(item.name)) {
-          this.totalScanned++;
-          await this.checkIfOrphaned(fullPath, item.name);
-        }
-      }
-    } catch (error) {
-      console.warn(`⚠️  Could not scan directory ${dirPath}: ${error.message}`);
+      await fsp.mkdir(directory, { mode: 0o700 });
+    } catch (mkdirError) {
+      if (mkdirError.code !== "EEXIST") throw mkdirError;
     }
+    stat = await fsp.lstat(directory);
   }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe directory: " + directory);
+}
 
-  /**
-   * Check if we should scan a directory based on WordPress media organization
-   */
-  shouldScanDirectory(parentPath, dirName) {
-    const relativePath = path.relative(UPLOADS_PATH, parentPath);
+async function regularFile(file) {
+  await checkedDirectory(path.dirname(file));
+  const stat = await fsp.lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsafe file: " + file);
+  return stat;
+}
 
-    // Root uploads directory - scan year folders (YYYY)
-    if (relativePath === "" || relativePath === ".") {
-      return /^\d{4}$/.test(dirName); // Match 2020, 2021, 2022, etc.
+function sameFile(a, b) {
+  return ["dev", "ino", "size", "mtimeNs", "ctimeNs"].every(key => a[key] === b[key]);
+}
+
+function imageRelationship(name) {
+  const extensionMatch = name.match(IMAGE_EXTENSION);
+  if (!extensionMatch) return null;
+  const extension = extensionMatch[1];
+  const stem = name.slice(0, -extension.length);
+  const webpSource = extension.replace(/(\..+)\.webp$/i, "$1");
+  const size = SIZE_PATTERNS.map(pattern => stem.match(pattern)).find(Boolean);
+  const modified = PARENT_PATTERNS.map(pattern => stem.match(pattern)).find(Boolean);
+  const parents = new Set();
+  const add = parent => {
+    parents.add(parent + extension);
+    if (webpSource !== extension) parents.add(parent + webpSource);
+  };
+
+  if (size) {
+    // A modifier can be part of the original name. Check the immediate parent first.
+    add(size[1] + size[2]);
+    if (size[2]) {
+      add(size[1] + size[2].replace(/(?:-e\d+|-scaled)$/i, ""));
+      add(size[1]);
     }
-
-    // Year directory - scan month folders (MM)
-    if (/^\d{4}$/.test(path.basename(parentPath))) {
-      return /^(0[1-9]|1[0-2])$/.test(dirName); // Match 01-12
-    }
-
-    // Don't scan deeper than year/month
-    return false;
+  } else if (modified) {
+    add(modified[1]);
+    add(modified[1] + modified[2].replace(/(?:-e\d+|-scaled)$/i, ""));
   }
+  if (webpSource !== extension) parents.add(stem + webpSource);
+  // A native image ending in a modifier can be the only original left.
+  return { parents, candidate: Boolean(size || (modified && webpSource !== extension)) };
+}
 
-  /**
-   * Check if a file is an image file
-   */
-  isImageFile(filename) {
-    return (
-      /\.(jpg|jpeg|png|gif|webp)$/i.test(filename) ||
-      /\.(jpg|jpeg|png|gif)\.webp$/i.test(filename)
-    );
+async function parentExists(directory, name) {
+  // Let the filesystem resolve case. Treat an exact link as ambiguous without following it.
+  try {
+    const stat = await fsp.lstat(path.join(directory, name));
+    return stat.isFile() || stat.isSymbolicLink();
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
   }
+}
 
-  /**
-   * Check if an image file is an orphaned size variant or parent file
-   */
-  async checkIfOrphaned(filePath, filename) {
-    // Check SIZE VARIANTS first (files with dimensions)
-    for (const pattern of SIZE_PATTERNS) {
-      const match = filename.match(pattern);
-      if (match) {
-        const baseName = match[1];
-        const extension = match[4];
-        const directory = path.dirname(filePath);
-
-        // For WebP copies (e.g., image-300x200.jpg.webp), we need to look for:
-        // 1. Original parent (image.jpg)
-        // 2. WebP parent (image.jpg.webp)
-        const isWebPCopy = extension.includes(".webp");
-        const originalExtension = isWebPCopy
-          ? extension.replace(".webp", "")
-          : extension;
-
-        // Check for parent files
-        let parentExists = false;
-        try {
-          const dirContents = await fs.readdir(directory);
-          parentExists = dirContents.some((file) => {
-            if (!file.startsWith(baseName)) return false;
-
-            // Check if this file matches size patterns (skip if it does)
-            if (SIZE_PATTERNS.some((p) => p.test(file))) return false;
-            if (PARENT_PATTERNS.some((p) => p.test(file))) return false;
-
-            // For WebP copies, look for either original parent or WebP parent
-            if (isWebPCopy) {
-              return (
-                file === `${baseName}${originalExtension}` || // Original parent
-                file === `${baseName}${extension}`
-              ); // WebP parent
-            } else {
-              // For regular files, just match the extension
-              return file.endsWith(extension);
-            }
-          });
-        } catch (error) {
-          // Continue if can't read directory
-        }
-
-        if (!parentExists) {
-          const stat = await fs.stat(filePath);
-          const orphanedFile = {
-            path: filePath,
-            filename: filename,
-            size: stat.size,
-            baseName: baseName,
-            dimensions: `${match[2]}x${match[3]}`,
-            relativePath: path.relative(UPLOADS_PATH, filePath),
-          };
-
-          this.orphanedFiles.push(orphanedFile);
-          this.totalSize += stat.size;
-
-          // Log orphaned file found
-          await this.logToCsv(
-            "ORPHAN_FOUND",
-            filePath,
-            stat.size,
-            orphanedFile.dimensions,
-            baseName,
-            "FOUND",
-            ""
-          );
-        }
-        return; // Found a match, stop checking
-      }
-    }
-
-    // Check PARENT FILES (scaled, edited, etc. without dimensions)
-    for (const pattern of PARENT_PATTERNS) {
-      const match = filename.match(pattern);
-      if (match) {
-        const baseName = match[1];
-        const extension = match[2];
-        const directory = path.dirname(filePath);
-
-        // For WebP copies (e.g., image-scaled.jpg.webp), we need to look for:
-        // 1. Original parent (image.jpg)
-        // 2. WebP parent (image.jpg.webp)
-        const isWebPCopy = extension.includes(".webp");
-        const originalExtension = isWebPCopy
-          ? extension.replace(".webp", "")
-          : extension;
-
-        // Check for original parent files
-        let parentExists = false;
-        try {
-          const dirContents = await fs.readdir(directory);
-          parentExists = dirContents.some((file) => {
-            if (!file.startsWith(baseName)) return false;
-
-            // Skip other generated files (size variants, other parent files)
-            if (SIZE_PATTERNS.some((p) => p.test(file))) return false;
-            if (PARENT_PATTERNS.some((p) => p.test(file))) return false;
-
-            // For WebP copies, look for either original parent or WebP parent
-            if (isWebPCopy) {
-              return (
-                file === `${baseName}${originalExtension}` || // Original parent
-                file === `${baseName}${extension}`
-              ); // WebP parent
-            } else {
-              // For regular files, just match the extension
-              return file.endsWith(extension);
-            }
-          });
-        } catch (error) {
-          // Continue if can't read directory
-        }
-
-        if (!parentExists) {
-          const stat = await fs.stat(filePath);
-          const orphanedFile = {
-            path: filePath,
-            filename: filename,
-            size: stat.size,
-            baseName: baseName,
-            dimensions: "parent", // Mark as parent file, not size variant
-            relativePath: path.relative(UPLOADS_PATH, filePath),
-          };
-
-          this.orphanedFiles.push(orphanedFile);
-          this.totalSize += stat.size;
-
-          // Log orphaned file found
-          await this.logToCsv(
-            "ORPHAN_FOUND",
-            filePath,
-            stat.size,
-            "parent",
-            baseName,
-            "FOUND",
-            ""
-          );
-        }
-        return; // Found a match, stop checking
-      }
-    }
+async function scan(uploads) {
+  const candidates = [];
+  let scanned = 0;
+  async function read(directory) {
+    await checkedDirectory(directory);
+    return fsp.readdir(directory, { withFileTypes: true });
   }
-
-  /**
-   * Display scan results
-   */
-  displayResults(isDryRun = false) {
-    console.log("\n" + "=".repeat(60));
-    console.log(isDryRun ? "🔍 DRY RUN RESULTS" : "📋 ORPHANED FILES FOUND");
-    console.log("=".repeat(60));
-
-    if (this.orphanedFiles.length === 0) {
-      console.log("✅ No orphaned image size files found!");
-      return;
-    }
-
-    // Group by directory for better organization
-    const byDirectory = {};
-    this.orphanedFiles.forEach((file) => {
-      const dir = path.dirname(file.relativePath);
-      if (!byDirectory[dir]) byDirectory[dir] = [];
-      byDirectory[dir].push(file);
-    });
-
-    Object.keys(byDirectory)
-      .sort()
-      .forEach((dir) => {
-        console.log(`\n📁 ${dir}/`);
-        byDirectory[dir].forEach((file) => {
-          console.log(
-            `   🗑️  ${file.filename} (${file.dimensions}) - ${this.formatBytes(
-              file.size
-            )}`
-          );
-        });
-      });
-
-    console.log("\n" + "=".repeat(60));
-    console.log(`📊 SUMMARY:`);
-    console.log(`   Orphaned files: ${this.orphanedFiles.length}`);
-    console.log(`   Total size: ${this.formatBytes(this.totalSize)}`);
-
-    if (isDryRun) {
-      console.log(
-        "\n💡 Run with --delete to actually remove these files (with backup)"
-      );
-    }
-  }
-
-  /**
-   * Delete orphaned files with backup
-   */
-  async deleteWithBackup() {
-    if (this.orphanedFiles.length === 0) {
-      console.log("✅ No orphaned files to delete!");
-      await this.logToCsv(
-        "DELETE_OPERATION",
-        "",
-        0,
-        "",
-        "",
-        "SUCCESS",
-        "No orphaned files to delete"
-      );
-      return;
-    }
-
-    this.displayResults(false);
-
-    console.log("\n📦 Creating backup before deletion...");
-    if (this.deleteBackups) {
-      console.log(
-        "🗑️  --delete flag detected: backup directory will be cleaned up"
-      );
-    } else {
-      console.log(
-        "💾 Backup preservation: backup directory will be kept (default)"
-      );
-    }
-    await this.createSimpleBackup();
-    await this.logToCsv(
-      "BACKUP_CREATED",
-      this.backupPath,
-      this.totalSize,
-      "",
-      "",
-      "SUCCESS",
-      `Backup created with ${this.orphanedFiles.length} files`
-    );
-
-    console.log("🗑️  Deleting orphaned files...");
-    let deletedCount = 0;
-    let failedCount = 0;
-
-    for (const file of this.orphanedFiles) {
-      try {
-        await fs.unlink(file.path);
-        deletedCount++;
-        console.log(`   ✅ Deleted: ${file.relativePath}`);
-        await this.logToCsv(
-          "FILE_DELETED",
-          file.path,
-          file.size,
-          file.dimensions,
-          file.baseName,
-          "SUCCESS",
-          ""
-        );
-      } catch (error) {
-        failedCount++;
-        console.log(
-          `   ❌ Failed to delete: ${file.relativePath} - ${error.message}`
-        );
-        await this.logToCsv(
-          "FILE_DELETE_FAILED",
-          file.path,
-          file.size,
-          file.dimensions,
-          file.baseName,
-          "ERROR",
-          error.message
-        );
-      }
-    }
-
-    // Log summary
-    await this.logToCsv(
-      "DELETE_SUMMARY",
-      "",
-      this.totalSize,
-      "",
-      "",
-      "SUCCESS",
-      `${deletedCount} deleted, ${failedCount} failed`
-    );
-
-    console.log("\n" + "=".repeat(60));
-    console.log("✅ CLEANUP COMPLETE!");
-    console.log("=".repeat(60));
-    console.log(`📊 Results:`);
-    console.log(`   Files deleted: ${deletedCount}`);
-    console.log(`   Failed deletions: ${failedCount}`);
-    console.log(`   Space freed: ${this.formatBytes(this.totalSize)}`);
-    console.log(`\n💾 Backup created: ${this.backupPath}`);
-    if (!this.deleteBackups) {
-      const tempDir = this.backupPath.replace(".zip", "-temp");
-      console.log(`💾 Backup directory preserved: ${tempDir}`);
-    }
-    console.log(`📝 Log saved: ${this.logPath}`);
-    console.log(
-      `\n🔄 To restore files manually, extract: ${path.basename(
-        this.backupPath
-      )}`
-    );
-
-    // Add convenient restore command
-    const backupFileName = path.basename(this.backupPath);
-    console.log(`\n📋 To restore using this script, copy and paste:`);
-    console.log(`   node app.js --restore ${backupFileName}`);
-    console.log(`   node app.js --restore ${backupFileName} --delete`);
-    console.log(`   (Use --delete to cleanup ZIP file after restore)`);
-  }
-
-  /**
-   * Create backup zip file
-   */
-  async createSimpleBackup() {
-    const timestamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, "-")
-      .slice(0, 19);
-    const tempDir = path.join(
-      UPLOADS_PATH,
-      `${BACKUP_PREFIX}-${timestamp}-temp`
-    );
-    const zipPath = path.join(
-      UPLOADS_PATH,
-      `${BACKUP_PREFIX}-${timestamp}.zip`
-    );
-    this.backupPath = zipPath;
-
-    // Create temporary directory
-    await fs.mkdir(tempDir, { recursive: true });
-
-    // Create manifest
-    const manifest = {
-      created: new Date().toISOString(),
-      totalFiles: this.orphanedFiles.length,
-      totalSize: this.totalSize,
-      files: this.orphanedFiles.map((f) => ({
-        path: f.relativePath,
-        size: f.size,
-        baseName: f.baseName,
-        dimensions: f.dimensions,
-      })),
-    };
-
-    await fs.writeFile(
-      path.join(tempDir, "manifest.json"),
-      JSON.stringify(manifest, null, 2)
-    );
-
-    // Copy files maintaining directory structure
-    for (const file of this.orphanedFiles) {
-      const targetPath = path.join(tempDir, file.relativePath);
-      const targetDir = path.dirname(targetPath);
-
-      await fs.mkdir(targetDir, { recursive: true });
-      await fs.copyFile(file.path, targetPath);
-    }
-
-    // Create ZIP file
-    const archiver = require("archiver");
-    const output = fsSync.createWriteStream(zipPath);
-    const archive = archiver("zip", { zlib: { level: 9 } });
-
-    return new Promise((resolve, reject) => {
-      output.on("close", async () => {
-        const zipSize = archive.pointer();
-        // Keep temporary directory by default (delete only with --delete flag)
-        if (!this.deleteBackups) {
-          console.log(
-            `   ✅ Backup ZIP created: ${this.formatBytes(
-              zipSize
-            )} - ${path.basename(zipPath)}`
-          );
-          console.log(`   💾 Backup directory preserved: ${tempDir}`);
-          resolve();
-        } else {
+  for (const year of await read(uploads)) {
+    if (!year.isDirectory() || !/^\d{4}$/.test(year.name)) continue;
+    const yearPath = path.join(uploads, year.name);
+    for (const month of await read(yearPath)) {
+      if (!month.isDirectory() || !/^(0[1-9]|1[0-2])$/.test(month.name)) continue;
+      const directory = path.join(yearPath, month.name);
+      const images = (await read(directory)).filter(entry => entry.isFile())
+        .map(entry => ({ name: entry.name, relationship: imageRelationship(entry.name) }))
+        .filter(entry => entry.relationship);
+      scanned += images.length;
+      const parentIdentities = new Set();
+      const identity = stat => stat.dev + ":" + stat.ino;
+      const knownParents = new Map();
+      // Dimension-like originals can themselves have generated sizes.
+      for (const image of images) {
+        for (const parent of image.relationship.parents) {
+          if (knownParents.has(parent)) continue;
           try {
-            await fs.rm(tempDir, { recursive: true });
-            console.log(
-              `   ✅ Backup ZIP created: ${this.formatBytes(
-                zipSize
-              )} - ${path.basename(zipPath)}`
-            );
-            resolve();
+            const stat = await fsp.lstat(path.join(directory, parent), { bigint: true });
+            if (stat.isFile()) parentIdentities.add(identity(stat));
+            knownParents.set(parent, stat.isFile() || stat.isSymbolicLink());
           } catch (error) {
-            console.warn(
-              `⚠️  Could not delete temporary directory: ${error.message}`
-            );
-            resolve(); // Still resolve since ZIP was created successfully
+            if (error.code !== "ENOENT") throw error;
+            knownParents.set(parent, false);
           }
         }
-      });
-
-      archive.on("error", reject);
-      output.on("error", reject);
-
-      archive.pipe(output);
-      archive.directory(tempDir, false);
-      archive.finalize();
-    });
-  }
-
-  /**
-   * Find the latest backup ZIP file
-   */
-  async findLatestBackup() {
-    try {
-      const uploadsFiles = await fs.readdir(UPLOADS_PATH);
-      const backupZips = uploadsFiles
-        .filter(
-          (file) => file.startsWith(BACKUP_PREFIX) && file.endsWith(".zip")
-        )
-        .sort()
-        .reverse(); // Most recent first
-
-      if (backupZips.length === 0) {
-        return null;
       }
-
-      return backupZips[0]; // Return the most recent ZIP file
-    } catch (error) {
-      console.warn(`⚠️  Could not read uploads directory: ${error.message}`);
-      return null;
+      for (const { name, relationship } of images) {
+        if (!relationship.candidate) continue;
+        const fullPath = path.join(directory, name);
+        const stat = await regularFile(fullPath);
+        if (parentIdentities.has(identity(stat))) continue;
+        const hasParent = [...relationship.parents].some(parent => knownParents.get(parent));
+        if (!hasParent) candidates.push({ path: path.relative(uploads, fullPath).split(path.sep).join("/"), stat, parents: relationship.parents });
+      }
     }
   }
+  return { candidates, scanned };
+}
 
-  /**
-   * Restore files from backup ZIP
-   */
-  async restoreFromBackup(backupFileName) {
-    if (!backupFileName) {
-      throw new Error("Please specify a backup ZIP file name");
+function archivePath(raw, directory = false) {
+  if (typeof raw !== "string") throw new Error("Invalid archive path");
+  // Older Windows manifests used backslashes. Apply the same validation after normalization.
+  const slashes = raw.replace(/\\/g, "/");
+  const normalized = directory ? slashes.replace(/\/$/, "") : slashes;
+  const parts = normalized.split("/");
+  if (parts.some(part => !part || part === "." || part === ".." ||
+      /[<>:"|?*\x00-\x1f]|[. ]$/.test(part) ||
+      /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\s*\.|$)/i.test(part))) {
+    throw new Error("Unsafe archive path: " + JSON.stringify(raw));
+  }
+  return normalized;
+}
+
+function hash(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+async function measure(stream, limit, destination) {
+  const digest = createHash("sha256");
+  let size = 0;
+  let checksum = 0;
+  const meter = new Transform({
+    transform(chunk, encoding, callback) {
+      size += chunk.length;
+      if (size > limit) return callback(new Error("File exceeds its declared size"));
+      digest.update(chunk);
+      checksum = crc32(chunk, checksum);
+      callback(null, chunk);
+    },
+  });
+  await pipeline(stream, meter, destination || (async function (source) {
+    for await (const chunk of source) {
+      // Consume verified bytes without writing them.
     }
+  }));
+  return { size, checksum, sha256: digest.digest("hex") };
+}
 
-    const backupPath = path.resolve(UPLOADS_PATH, backupFileName);
+async function inspectBackup(zipPath, stage) {
+  const initial = await regularFile(zipPath);
+  const { files } = await unzipper.Open.file(zipPath);
+  const entries = new Map();
+  const directories = [];
+  const seen = new Set();
+  const key = name => process.platform === "win32" ? name.toLowerCase() : name;
+  for (const entry of files) {
+    const mode = (entry.externalFileAttributes >>> 16) & 0o170000;
+    const isDirectory = entry.type === "Directory";
+    const name = archivePath(entry.path, isDirectory);
+    if ((mode && mode !== (isDirectory ? 0o040000 : 0o100000)) ||
+        (entry.externalFileAttributes & 0x400) || seen.has(key(name))) {
+      throw new Error("Unsafe or duplicate ZIP entry: " + name);
+    }
+    seen.add(key(name));
+    if (isDirectory) directories.push(name);
+    else entries.set(name, entry);
+  }
+  const manifestEntry = entries.get("manifest.json");
+  if (!manifestEntry || manifestEntry.uncompressedSize > 8 * 1024 * 1024) {
+    throw new Error("Missing or oversized backup manifest");
+  }
+  const chunks = [];
+  const manifestBytes = await measure(manifestEntry.stream(), manifestEntry.uncompressedSize, async source => {
+    for await (const chunk of source) chunks.push(chunk);
+  });
+  verifyEntry(manifestEntry, manifestBytes, "manifest.json");
+  const manifest = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (!Array.isArray(manifest?.files) || !manifest.files.length ||
+      manifest.files.length !== entries.size - 1 || manifest.totalFiles !== manifest.files.length ||
+      (manifest.version !== undefined && manifest.version !== 1)) {
+    throw new Error("Invalid backup manifest");
+  }
 
+  const listed = new Set();
+  const neededDirectories = new Set();
+  const records = manifest.files.map(record => {
+    const name = archivePath(record?.path);
+    const entry = entries.get(name);
+    const supportedPath = /^(?:\d{4}\/(?:(?:0[1-9]|1[0-2])\/)?)?[^/]+$/.test(name);
+    if (!supportedPath || !imageRelationship(path.posix.basename(name)) ||
+        !entry || listed.has(name) || !Number.isSafeInteger(record.size) || record.size < 0 ||
+        entry.uncompressedSize !== record.size ||
+        ((manifest.version === 1 || record.sha256 !== undefined) &&
+          (typeof record.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.sha256)))) {
+      throw new Error("Invalid manifest record: " + name);
+    }
+    listed.add(name);
+    for (let dir = path.posix.dirname(name); dir !== "."; dir = path.posix.dirname(dir)) {
+      neededDirectories.add(dir);
+    }
+    return { name, size: record.size, sha256: record.sha256, entry };
+  });
+  if (directories.some(dir => !neededDirectories.has(dir)) ||
+      manifest.totalSize !== records.reduce((sum, record) => sum + record.size, 0)) {
+    throw new Error("Backup contents do not match the manifest");
+  }
+
+  for (const [index, record] of records.entries()) {
+    if (stage) record.staged = path.join(stage, String(index));
+    const destination = record.staged && fs.createWriteStream(record.staged, { flags: "wx", mode: 0o600 });
+    const measured = await measure(record.entry.stream(), record.size, destination);
+    verifyEntry(record.entry, measured, record.name);
+    if (record.sha256 && record.sha256 !== measured.sha256) throw new Error("SHA-256 mismatch: " + record.name);
+    record.sha256 = measured.sha256;
+  }
+  if (!sameFile(initial, await regularFile(zipPath))) throw new Error("Backup changed during verification");
+  return { records, stat: initial };
+}
+
+function verifyEntry(entry, measured, name) {
+  if (measured.size !== entry.uncompressedSize || measured.checksum !== entry.crc32) {
+    throw new Error("ZIP integrity check failed: " + name);
+  }
+}
+
+async function createBackup(directory, uploads, candidates, stage) {
+  await checkedDirectory(directory, true);
+  const records = [];
+  for (const [index, candidate] of candidates.entries()) {
+    archivePath(candidate.path);
+    const source = path.join(uploads, candidate.path);
+    if (!sameFile(candidate.stat, await regularFile(source))) throw new Error("Candidate changed: " + candidate.path);
+    const staged = path.join(stage, String(index));
+    const size = Number(candidate.stat.size);
+    const { sha256, size: copied } = await measure(fs.createReadStream(source, { flags: readFlags() }), size,
+      fs.createWriteStream(staged, { flags: "wx", mode: 0o600 }));
+    if (copied !== size || !sameFile(candidate.stat, await regularFile(source))) {
+      throw new Error("Candidate changed: " + candidate.path);
+    }
+    records.push({ path: candidate.path, size, sha256, staged });
+  }
+
+  const stem = BACKUP_PREFIX + "-" + new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomUUID();
+  const zipPath = path.join(directory, stem + ".zip");
+  const pending = path.join(directory, stem + ".partial");
+  const output = await fsp.open(pending, "wx", 0o600);
+  try {
+    const archive = archiver("zip", { zlib: { level: 6 } });
+    archive.on("warning", error => archive.destroy(error));
+    const write = pipeline(archive, output.createWriteStream());
+    const manifest = {
+      version: 1,
+      created: new Date().toISOString(),
+      totalFiles: records.length,
+      totalSize: records.reduce((sum, record) => sum + record.size, 0),
+      files: records.map(({ staged, ...record }) => record),
+    };
     try {
-      await fs.access(backupPath);
+      archive.append(JSON.stringify(manifest), { name: "manifest.json" });
+      for (const record of records) archive.file(record.staged, { name: record.path });
+      await Promise.all([write, archive.finalize()]);
     } catch (error) {
-      throw new Error(`Backup ZIP file not found: ${backupPath}`);
+      archive.destroy(error);
+      await write.catch(() => {});
+      throw error;
     }
-
-    console.log(`🔄 Restoring from backup ZIP: ${backupFileName}`);
-    if (this.deleteBackups) {
-      console.log(
-        "🗑️  --delete flag detected: backup ZIP will be deleted after restore"
-      );
-    } else {
-      console.log("💾 Backup ZIP will be preserved after restore (default)");
+    const verified = await inspectBackup(pending);
+    const expected = new Map(records.map(record => [record.path, record.sha256]));
+    if (verified.records.length !== expected.size ||
+        verified.records.some(record => expected.get(record.name) !== record.sha256)) {
+      throw new Error("Verified backup does not match the scanned candidates");
     }
-    await this.logToCsv(
-      "RESTORE_START",
-      backupPath,
-      0,
-      "",
-      "",
-      "SUCCESS",
-      `Restoring from: ${backupFileName}`
-    );
+    // Publish only after verification and refuse to replace another backup.
+    await checkedDirectory(directory);
+    await fsp.link(pending, zipPath);
+    await fsp.unlink(pending);
+    const stat = await regularFile(zipPath);
+    // Creating and removing a hard link can change ctime.
+    if (["dev", "ino", "size", "mtimeNs"].some(key => stat[key] !== verified.stat[key])) {
+      throw new Error("Backup changed while being published");
+    }
+    return { zipPath, records, stat };
+  } catch (error) {
+    await output.close().catch(() => {});
+    await fsp.unlink(pending).catch(() => {});
+    throw error;
+  }
+}
 
-    // Extract ZIP to temporary directory
-    const extractPath = path.join(UPLOADS_PATH, `restore-temp-${Date.now()}`);
-    await fs.mkdir(extractPath, { recursive: true });
+function readFlags() {
+  return fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+}
 
+async function latestBackup(directories) {
+  const backups = [];
+  for (const directory of new Set(directories)) {
     try {
-      // Extract ZIP file
-      const unzipper = require("unzipper");
-      await new Promise((resolve, reject) => {
-        fsSync
-          .createReadStream(backupPath)
-          .pipe(unzipper.Extract({ path: extractPath }))
-          .on("close", resolve)
-          .on("error", reject);
-      });
-
-      const manifestPath = path.join(extractPath, "manifest.json");
-      const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-
-      let restoredCount = 0;
-
-      for (const fileInfo of manifest.files) {
-        const sourcePath = path.join(extractPath, fileInfo.path);
-        const targetPath = path.join(UPLOADS_PATH, fileInfo.path);
-        const targetDir = path.dirname(targetPath);
-
-        try {
-          await fs.mkdir(targetDir, { recursive: true });
-          await fs.copyFile(sourcePath, targetPath);
-          restoredCount++;
-          console.log(`   ✅ Restored: ${fileInfo.path}`);
-          await this.logToCsv(
-            "FILE_RESTORED",
-            targetPath,
-            fileInfo.size,
-            fileInfo.dimensions,
-            fileInfo.baseName,
-            "SUCCESS",
-            ""
-          );
-        } catch (error) {
-          console.log(
-            `   ❌ Failed to restore: ${fileInfo.path} - ${error.message}`
-          );
-          await this.logToCsv(
-            "FILE_RESTORE_FAILED",
-            targetPath,
-            fileInfo.size,
-            fileInfo.dimensions,
-            fileInfo.baseName,
-            "ERROR",
-            error.message
-          );
+      await checkedDirectory(directory);
+      for (const entry of await fsp.readdir(directory, { withFileTypes: true })) {
+        if (entry.isFile() && /^wp-oic-.*\.zip$/.test(entry.name)) {
+          const file = path.join(directory, entry.name);
+          backups.push({ file, modified: (await regularFile(file)).mtimeMs });
         }
       }
-
-      await this.logToCsv(
-        "RESTORE_COMPLETE",
-        "",
-        0,
-        "",
-        "",
-        "SUCCESS",
-        `${restoredCount} files restored from ${backupFileName}`
-      );
-      console.log(`\n✅ Restore complete! ${restoredCount} files restored.`);
-    } finally {
-      // Clean up temporary extraction directory
-      try {
-        await fs.rm(extractPath, { recursive: true });
-      } catch (error) {
-        console.warn(
-          `⚠️  Could not delete temporary extraction directory: ${error.message}`
-        );
-      }
-    }
-
-    // Conditionally delete backup ZIP file based on --delete flag
-    if (!this.deleteBackups) {
-      console.log(`💾 Backup ZIP preserved: ${backupFileName}`);
-      await this.logToCsv(
-        "BACKUP_PRESERVED",
-        backupPath,
-        0,
-        "",
-        "",
-        "SUCCESS",
-        `Backup ZIP preserved (default behavior)`
-      );
-    } else {
-      try {
-        await fs.unlink(backupPath);
-        console.log(`🗑️  Backup ZIP deleted: ${backupFileName}`);
-        await this.logToCsv(
-          "BACKUP_DELETED",
-          backupPath,
-          0,
-          "",
-          "",
-          "SUCCESS",
-          `Backup ZIP deleted due to --delete flag`
-        );
-      } catch (error) {
-        console.log(`⚠️  Could not delete backup ZIP: ${error.message}`);
-        await this.logToCsv(
-          "BACKUP_DELETE_FAILED",
-          backupPath,
-          0,
-          "",
-          "",
-          "ERROR",
-          error.message
-        );
-      }
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
     }
   }
+  backups.sort((a, b) => a.modified > b.modified ? -1 : a.modified < b.modified ? 1 : b.file.localeCompare(a.file));
+  if (!backups.length) throw new Error("No backup ZIP found");
+  return backups[0].file;
+}
 
-  /**
-   * Format bytes to human readable format
-   */
-  formatBytes(bytes) {
-    if (bytes === 0) return "0 Bytes";
-    const k = 1024;
-    const sizes = ["Bytes", "KB", "MB", "GB"];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+async function resolveBackup(value, backupDir, uploads) {
+  if (value === true) return latestBackup([backupDir, uploads]);
+  if (path.basename(value) !== value) return path.resolve(value);
+  for (const directory of [backupDir, uploads]) {
+    const file = path.join(directory, value);
+    try {
+      await regularFile(file);
+      return file;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  return path.resolve(value);
+}
+
+async function createLog() {
+  const directory = path.resolve("logs");
+  await checkedDirectory(directory, true);
+  const file = path.join(directory, BACKUP_PREFIX + "-" + randomUUID() + ".csv");
+  const output = await fsp.open(file, "wx", 0o600);
+  try {
+    await output.writeFile("timestamp,action,path,bytes,status,details\n");
+  } catch (error) {
+    await output.close();
+    throw error;
+  }
+  console.log("CSV log: " + file);
+  return {
+    write: (action, name, bytes, status, detail = "") => output.writeFile(
+      [new Date().toISOString(), action, name, bytes, status, detail]
+        .map(value => '"' + String(value).replace(/"/g, '""') + '"').join(",") + "\n"),
+    close: () => output.close(),
+  };
+}
+
+async function clean(uploads, backupDir, candidates, stage, log) {
+  const backup = await createBackup(backupDir, uploads, candidates, stage);
+  console.log("Verified backup: " + backup.zipPath);
+  await log.write("BACKUP", backup.zipPath, 0, "VERIFIED");
+  const currentCandidates = new Set((await scan(uploads)).candidates.map(candidate => candidate.path));
+  let deleted = 0;
+  let failed = 0;
+  let skipped = 0;
+  let bytes = 0;
+  for (const [index, candidate] of candidates.entries()) {
+    const source = path.join(uploads, candidate.path);
+    const { size, sha256 } = backup.records[index];
+    let status;
+    let detail = "";
+    try {
+      if (!sameFile(backup.stat, await regularFile(backup.zipPath))) throw new Error("Verified backup changed");
+      const before = await regularFile(source);
+      const current = currentCandidates.has(candidate.path) && sameFile(candidate.stat, before) &&
+        await measure(fs.createReadStream(source, { flags: readFlags() }), size);
+      let hasParent = false;
+      for (const parent of candidate.parents) {
+        if (await parentExists(path.dirname(source), parent)) {
+          hasParent = true;
+          break;
+        }
+      }
+      if (!current || current.sha256 !== sha256 || hasParent || !sameFile(before, await regularFile(source))) {
+        status = "SKIPPED";
+        skipped++;
+        detail = "Candidate changed or a parent appeared";
+      } else {
+        await fsp.unlink(source);
+        status = "DELETED";
+        deleted++;
+        bytes += size;
+      }
+    } catch (error) {
+      if (error.code === "ENOENT" && error.path === source) {
+        status = "SKIPPED";
+        skipped++;
+      } else {
+        status = "FAILED";
+        failed++;
+      }
+      detail = error.message;
+    }
+    console.log(status + " " + candidate.path + (detail ? " (" + detail + ")" : ""));
+    await log.write("CLEAN", candidate.path, status === "DELETED" ? size : 0, status, detail);
+  }
+  const summary = "Cleanup: " + deleted + " deleted, " + failed + " failed, " + skipped + " skipped, " + bytes + " bytes removed.";
+  console.log(summary);
+  await log.write("CLEAN_SUMMARY", "", bytes, failed || skipped ? "INCOMPLETE" : "SUCCESS", summary);
+  return failed || skipped ? 1 : 0;
+}
+
+async function restore(uploads, zipPath, stage, removeBackup, log) {
+  console.log("Restoring backup: " + zipPath);
+  const backup = await inspectBackup(zipPath, stage);
+  let restored = 0;
+  let failed = 0;
+  for (const record of backup.records) {
+    const destination = path.join(uploads, record.name);
+    let status;
+    let detail = "";
+    try {
+      if (!within(uploads, destination)) throw new Error("Destination escapes uploads");
+      await checkedDirectory(path.dirname(destination), true);
+      await fsp.copyFile(record.staged, destination, fs.constants.COPYFILE_EXCL);
+      const stat = await regularFile(destination);
+      const measured = await measure(fs.createReadStream(destination, { flags: readFlags() }), record.size);
+      if (measured.size !== record.size || measured.sha256 !== record.sha256 ||
+          !sameFile(stat, await regularFile(destination))) {
+        throw new Error("Restored file failed integrity verification");
+      }
+      status = "RESTORED";
+      restored++;
+    } catch (error) {
+      status = "FAILED";
+      detail = error.code === "EEXIST" ? "Destination already exists" : error.message;
+      failed++;
+    }
+    console.log(status + " " + record.name + (detail ? " (" + detail + ")" : ""));
+    await log.write("RESTORE", record.name, status === "RESTORED" ? record.size : 0, status, detail);
+  }
+  const summary = "Restore: " + restored + " restored, " + failed + " failed.";
+  console.log(summary);
+  await log.write("RESTORE_SUMMARY", "", 0, failed ? "INCOMPLETE" : "SUCCESS", summary);
+  if (removeBackup && !failed) {
+    if (!sameFile(backup.stat, await regularFile(zipPath))) throw new Error("Backup changed during restore; ZIP retained");
+    await fsp.unlink(zipPath);
+    console.log("Backup deleted: " + zipPath);
+  } else {
+    console.log("Backup retained: " + zipPath);
+  }
+  return failed ? 1 : 0;
+}
+
+async function main(args) {
+  let options;
+  try {
+    options = parseArgs([...args]);
+  } catch (error) {
+    console.error(error.message + ". See --help.");
+    return 2;
+  }
+  if (options["--help"]) {
+    help();
+    return 0;
+  }
+
+  let log;
+  let stage;
+  try {
+    const selected = path.resolve(options["--uploads"] || DEFAULT_UPLOADS);
+    await checkedDirectory(selected);
+    const uploads = await fsp.realpath(selected);
+    console.log("Uploads: " + uploads);
+    const backupDir = path.resolve(options["--backup-dir"] ||
+      path.join(os.homedir(), ".wp-oic", "backups", hash(uploads).slice(0, 16)));
+    if (options["--clean"] && (within(uploads, backupDir) || within(selected, backupDir))) {
+      throw new Error("Choose a backup directory outside uploads");
+    }
+    log = await createLog();
+    if (options["--restore"]) {
+      const zip = await resolveBackup(options["--restore"], backupDir, uploads);
+      stage = await fsp.mkdtemp(path.join(os.tmpdir(), "wp-oic-restore-"));
+      return await restore(uploads, zip, stage, options["--delete"], log);
+    }
+
+    const { candidates, scanned } = await scan(uploads);
+    console.log("Scanned images: " + scanned + ". Filename-based candidates: " + candidates.length + ".");
+    for (const candidate of candidates) {
+      console.log("CANDIDATE " + candidate.path);
+      await log.write("SCAN", candidate.path, candidate.stat.size, "CANDIDATE");
+    }
+    await log.write("SCAN_SUMMARY", "", 0, "SUCCESS", scanned + " scanned; " + candidates.length + " candidates");
+    if (!options["--clean"]) {
+      console.log("Dry run: no media files changed. Review candidates before cleanup.");
+      return 0;
+    }
+    if (!candidates.length) return 0;
+    stage = await fsp.mkdtemp(path.join(os.tmpdir(), "wp-oic-backup-"));
+    return await clean(uploads, backupDir, candidates, stage, log);
+  } catch (error) {
+    console.error("Operation failed: " + error.message);
+    if (log) await log.write("OPERATION", "", 0, "FAILED", error.message).catch(() => {});
+    return 1;
+  } finally {
+    if (stage) await fsp.rm(stage, { recursive: true, force: true });
+    if (log) await log.close();
   }
 }
 
-// Run the cleaner
-async function main() {
-  const cleaner = new OrphanedImageCleaner();
-  await cleaner.run();
-}
-
-main().catch(console.error);
+main(process.argv.slice(2)).then(code => {
+  process.exitCode = code;
+}).catch(error => {
+  console.error("Operation failed: " + error.message);
+  process.exitCode = 1;
+});
